@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+.env
+.env.*
+!.env.example
+kaggle.json
+**/kaggle.json
+
+*.pt
+*.pth
+*.h5
+
+.DS_Store
