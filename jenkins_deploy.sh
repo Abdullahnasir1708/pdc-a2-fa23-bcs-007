@@ -17,6 +17,7 @@ KAGGLE_DIR="$PROJECT_DIR/kaggle"
 DATA_DIR="$PROJECT_DIR/data"
 STAGING_DIR="$PROJECT_DIR/.jenkins_staging"
 OUTPUT_DIR="$STAGING_DIR/kaggle_output"
+KERNEL_WORK_DIR="$STAGING_DIR/kaggle-kernel"
 
 STUDENT_ID="FA23-BCS-007"
 
@@ -81,7 +82,6 @@ command -v "$DOCKER" >/dev/null || fail "Docker is missing"
 
 mkdir -p "$STAGING_DIR" "$OUTPUT_DIR"
 
-# Kaggle CLI supports the API token through this environment variable.
 export KAGGLE_API_TOKEN
 
 # -------------------------
@@ -163,11 +163,9 @@ BATCH_DIR="$STAGING_DIR/batch-dataset"
 rm -rf "$BATCH_DIR"
 mkdir -p "$BATCH_DIR"
 
-# Include the complete data directory so image files
-# committed alongside the CSV are included.
 cp -R "$DATA_DIR/." "$BATCH_DIR/"
 
-cp "$PROJECT_DIR/kaggle/dataset-metadata.template.json" \
+cp "$KAGGLE_DIR/dataset-metadata.template.json" \
    "$BATCH_DIR/dataset-metadata.json"
 
 python3 - "$BATCH_DIR/dataset-metadata.json" "$KAGGLE_BATCH_DATASET" <<'PY'
@@ -185,8 +183,6 @@ with open(path, "w") as f:
     json.dump(metadata, f, indent=2)
 PY
 
-# Create the dataset if it does not exist.
-# Otherwise publish a new version.
 if kaggle datasets status "$KAGGLE_BATCH_DATASET" >/dev/null 2>&1; then
     log "Batch dataset exists. Publishing new version."
 
@@ -245,16 +241,20 @@ else
 fi
 
 # -------------------------
-# UPDATE KAGGLE KERNEL INPUTS
+# PREPARE ISOLATED KAGGLE KERNEL
 # -------------------------
+
+log "Preparing isolated Kaggle kernel directory"
+
+rm -rf "$KERNEL_WORK_DIR"
+mkdir -p "$KERNEL_WORK_DIR"
+
+cp -R "$KAGGLE_DIR/." "$KERNEL_WORK_DIR/"
 
 log "Updating Kaggle kernel metadata"
 
-cp "$KAGGLE_DIR/kernel-metadata.json" \
-   "$STAGING_DIR/kernel-metadata.backup.json"
-
 python3 - \
-    "$KAGGLE_DIR/kernel-metadata.json" \
+    "$KERNEL_WORK_DIR/kernel-metadata.json" \
     "$KAGGLE_BATCH_DATASET" \
     "$KAGGLE_CHECKPOINT_DATASET" <<'PY'
 import json
@@ -294,7 +294,7 @@ PY
 
 log "Submitting Kaggle GPU retraining job"
 
-kaggle kernels push -p "$KAGGLE_DIR"
+kaggle kernels push -p "$KERNEL_WORK_DIR"
 
 # -------------------------
 # WAIT FOR KAGGLE COMPLETION
@@ -311,12 +311,12 @@ while (( ELAPSED < MAX_WAIT_SECONDS )); do
 
     log "Kaggle status: $STATUS"
 
-    if grep -qi "COMPLETE" <<< "$STATUS"; then
+    if grep -Eqi '(^|[^[:alpha:]])COMPLETE([^[:alpha:]]|$)' <<< "$STATUS"; then
         KAGGLE_COMPLETE=1
         break
     fi
 
-    if grep -Eqi "ERROR|FAILED|CANCELLED" <<< "$STATUS"; then
+    if grep -Eqi '(^|[^[:alpha:]])(ERROR|FAILED|CANCELLED)([^[:alpha:]]|$)' <<< "$STATUS"; then
         fail "Kaggle training failed: $STATUS"
     fi
 
@@ -405,7 +405,7 @@ log "Current deployed accuracy: $CURRENT_ACCURACY"
 # COMPARE ACCURACY
 # -------------------------
 
-python3 - "$NEW_ACCURACY" "$CURRENT_ACCURACY" <<'PY'
+if python3 - "$NEW_ACCURACY" "$CURRENT_ACCURACY" <<'PY'
 import sys
 
 new = float(sys.argv[1])
@@ -417,14 +417,17 @@ if new <= old:
 
 print("MODEL_ACCEPTED")
 PY
+then
+    log "MODEL ACCEPTED: New accuracy is better."
+else
+    COMPARE_RESULT=$?
 
-COMPARE_RESULT=$?
+    if [[ "$COMPARE_RESULT" -eq 2 ]]; then
+        log "MODEL REJECTED: New accuracy is not better."
+        log "Existing deployment will remain unchanged."
+        exit 0
+    fi
 
-if [[ "$COMPARE_RESULT" -eq 2 ]]; then
-    log "MODEL REJECTED: New accuracy is not better."
-    log "Existing deployment will remain unchanged."
-    exit 0
-elif [[ "$COMPARE_RESULT" -ne 0 ]]; then
     fail "Accuracy comparison failed."
 fi
 
@@ -444,7 +447,6 @@ mkdir -p "$DEPLOY_CONTEXT"
 cp "$PROJECT_DIR/Dockerfile" "$DEPLOY_CONTEXT/Dockerfile"
 cp -R "$PROJECT_DIR/app" "$DEPLOY_CONTEXT/app"
 
-# These are the newly trained files, not the old Git files.
 cp "$OUTPUT_DIR/model.pt" "$DEPLOY_CONTEXT/model.pt"
 cp "$OUTPUT_DIR/metrics.json" "$DEPLOY_CONTEXT/metrics.json"
 
@@ -532,7 +534,6 @@ log "Tagging validated candidate image"
 $DOCKER tag "$CANDIDATE_IMAGE" "$DOCKER_IMAGE:$VERSION_TAG"
 $DOCKER tag "$CANDIDATE_IMAGE" "$DOCKER_IMAGE:latest"
 
-# Push only after candidate validation.
 log "Pushing versioned image"
 
 $DOCKER push "$DOCKER_IMAGE:$VERSION_TAG"
