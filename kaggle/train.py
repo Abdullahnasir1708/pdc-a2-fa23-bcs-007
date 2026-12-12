@@ -3,17 +3,25 @@
 """
 PDC Assignment 2 - Food101 Training Script
 
-Supports:
-1. Initial training: 15 epochs on the complete 70% training split.
-2. Incremental training: 5 epochs on a new batch plus 30,000 replay images.
-3. ResNet50 with ImageNet pretrained weights for initial training.
-4. Multi-GPU training using DataParallel.
-5. Saves model.pt, metrics.json and resumable checkpoints.
+Initial training:
+    15 epochs on the complete 70% training split.
+
+Incremental training:
+    5 epochs on a new batch plus 30,000 replay images.
+
+Model:
+    ResNet50 with ImageNet pretrained weights initially.
+    DataParallel when multiple GPUs are available.
+
+Outputs:
+    model.pt
+    metrics.json
+    checkpoints/epoch_N.pt
 
 Expected batch CSV:
     image_id,label
 
-The image files must also be available under /kaggle/input.
+Batch images must be available under /kaggle/input.
 """
 
 import argparse
@@ -23,7 +31,6 @@ import random
 import re
 import time
 from pathlib import Path
-from collections import Counter
 
 import numpy as np
 from PIL import Image
@@ -34,9 +41,9 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import models, transforms
 
 
-# ---------------------------------------------------------
+# =========================================================
 # CONFIGURATION
-# ---------------------------------------------------------
+# =========================================================
 
 SEED = 137511505
 
@@ -49,6 +56,7 @@ WORK_DIR = Path("/kaggle/working")
 
 TRAIN_FRACTION = 0.70
 TEST_FRACTION = 0.20
+RESERVED_FRACTION = 0.10
 
 INITIAL_EPOCHS = 15
 INCREMENTAL_EPOCHS = 5
@@ -63,10 +71,14 @@ WEIGHT_DECAY = 0.01
 
 STUDENT_ID = "FA23-BCS-007"
 
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp"
+}
 
-# ---------------------------------------------------------
+
+# =========================================================
 # REPRODUCIBILITY
-# ---------------------------------------------------------
+# =========================================================
 
 def set_seed(seed=SEED):
 
@@ -81,9 +93,9 @@ def set_seed(seed=SEED):
     torch.backends.cudnn.benchmark = True
 
 
-# ---------------------------------------------------------
+# =========================================================
 # FILE HELPERS
-# ---------------------------------------------------------
+# =========================================================
 
 def read_lines(path):
 
@@ -101,13 +113,13 @@ def save_json(path, data):
 
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    with path.open("w") as file:
+    with path.open("w", encoding="utf-8") as file:
         json.dump(data, file, indent=4)
 
 
-# ---------------------------------------------------------
+# =========================================================
 # DETERMINISTIC DATASET SPLIT
-# ---------------------------------------------------------
+# =========================================================
 
 def generate_split(dataset_dir, output_dir):
 
@@ -117,6 +129,11 @@ def generate_split(dataset_dir, output_dir):
 
     original_train = read_lines(meta_dir / "train.txt")
     original_test = read_lines(meta_dir / "test.txt")
+
+    if len(classes) != 101:
+        raise ValueError(
+            f"Expected 101 classes, found {len(classes)}"
+        )
 
     class_images = {
         class_name: []
@@ -129,7 +146,7 @@ def generate_split(dataset_dir, output_dir):
 
         if class_name not in class_images:
             raise ValueError(
-                f"Unknown class in Food101 metadata: {class_name}"
+                f"Unknown Food101 class: {class_name}"
             )
 
         class_images[class_name].append(image_id)
@@ -157,18 +174,20 @@ def generate_split(dataset_dir, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     (output_dir / "train.txt").write_text(
-        "\n".join(train_ids) + "\n"
+        "\n".join(train_ids) + "\n",
+        encoding="utf-8"
     )
 
     (output_dir / "test.txt").write_text(
-        "\n".join(test_ids) + "\n"
+        "\n".join(test_ids) + "\n",
+        encoding="utf-8"
     )
 
     (output_dir / "reserved.txt").write_text(
-        "\n".join(reserved_ids) + "\n"
+        "\n".join(reserved_ids) + "\n",
+        encoding="utf-8"
     )
 
-    assert len(classes) == 101
     assert len(train_ids) == 70700
     assert len(test_ids) == 20200
     assert len(reserved_ids) == 10100
@@ -185,9 +204,36 @@ def generate_split(dataset_dir, output_dir):
     return classes
 
 
-# ---------------------------------------------------------
+def validate_split_files(train_file, test_file, reserved_file):
+
+    train_ids = read_lines(train_file)
+    test_ids = read_lines(test_file)
+    reserved_ids = read_lines(reserved_file)
+
+    if len(train_ids) != 70700:
+        raise ValueError("Training split must contain 70,700 images.")
+
+    if len(test_ids) != 20200:
+        raise ValueError("Testing split must contain 20,200 images.")
+
+    if len(reserved_ids) != 10100:
+        raise ValueError("Reserved split must contain 10,100 images.")
+
+    if not set(train_ids).isdisjoint(test_ids):
+        raise ValueError("Training and testing splits overlap.")
+
+    if not set(train_ids).isdisjoint(reserved_ids):
+        raise ValueError("Training and reserved splits overlap.")
+
+    if not set(test_ids).isdisjoint(reserved_ids):
+        raise ValueError("Testing and reserved splits overlap.")
+
+    print("All three dataset splits validated.")
+
+
+# =========================================================
 # DATASET
-# ---------------------------------------------------------
+# =========================================================
 
 class FoodDataset(Dataset):
 
@@ -199,7 +245,6 @@ class FoodDataset(Dataset):
         self.transform = transform
 
     def __len__(self):
-
         return len(self.samples)
 
     def __getitem__(self, index):
@@ -211,7 +256,8 @@ class FoodDataset(Dataset):
         if not image_path.is_absolute():
             image_path = self.image_dir / image_path
 
-        image = Image.open(image_path).convert("RGB")
+        with Image.open(image_path) as source:
+            image = source.convert("RGB")
 
         if self.transform:
             image = self.transform(image)
@@ -222,9 +268,9 @@ class FoodDataset(Dataset):
         return image, int(label)
 
 
-# ---------------------------------------------------------
+# =========================================================
 # FOOD101 SAMPLE CREATION
-# ---------------------------------------------------------
+# =========================================================
 
 def food101_samples(split_file, class_to_idx):
 
@@ -236,7 +282,7 @@ def food101_samples(split_file, class_to_idx):
 
         if class_name not in class_to_idx:
             raise ValueError(
-                f"Class not found in class mapping: {class_name}"
+                f"Unknown class in split: {class_name}"
             )
 
         samples.append(
@@ -246,16 +292,23 @@ def food101_samples(split_file, class_to_idx):
     return samples
 
 
-# ---------------------------------------------------------
+# =========================================================
 # BATCH CSV DISCOVERY
-# ---------------------------------------------------------
+# =========================================================
 
 def read_csv_header(path):
 
     try:
-        with path.open("r", newline="", encoding="utf-8-sig") as file:
+        with path.open(
+            "r",
+            newline="",
+            encoding="utf-8-sig"
+        ) as file:
+
             reader = csv.DictReader(file)
+
             return set(reader.fieldnames or [])
+
     except Exception:
         return set()
 
@@ -268,7 +321,14 @@ def locate_batch_csv(explicit_path=None):
 
         if not path.is_file():
             raise FileNotFoundError(
-                f"Specified batch CSV does not exist: {path}"
+                f"Batch CSV does not exist: {path}"
+            )
+
+        headers = read_csv_header(path)
+
+        if not {"image_id", "label"}.issubset(headers):
+            raise ValueError(
+                "Batch CSV must contain image_id and label columns."
             )
 
         return path
@@ -279,19 +339,19 @@ def locate_batch_csv(explicit_path=None):
 
         headers = read_csv_header(path)
 
-        if "image_id" in headers and "label" in headers:
+        if {"image_id", "label"}.issubset(headers):
             candidates.append(path)
 
-    if len(candidates) == 0:
+    if not candidates:
         raise FileNotFoundError(
-            "No batch CSV containing image_id,label was found "
-            "under /kaggle/input."
+            "No batch CSV containing image_id,label "
+            "was found under /kaggle/input."
         )
 
     if len(candidates) > 1:
 
         raise RuntimeError(
-            "Multiple batch CSV files were found. "
+            "Multiple matching batch CSV files found. "
             "Specify --batch-csv explicitly:\n"
             + "\n".join(str(path) for path in candidates)
         )
@@ -299,18 +359,9 @@ def locate_batch_csv(explicit_path=None):
     return candidates[0]
 
 
-# ---------------------------------------------------------
-# BATCH IMAGE DISCOVERY
-# ---------------------------------------------------------
-
-IMAGE_EXTENSIONS = {
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-    ".bmp"
-}
-
+# =========================================================
+# IMAGE INDEX
+# =========================================================
 
 def normalize_image_id(image_id):
 
@@ -336,15 +387,22 @@ def build_image_index():
         if path.suffix.lower() not in IMAGE_EXTENSIONS:
             continue
 
-        relative = str(path.relative_to(INPUT_DIR)).replace("\\", "/")
+        relative = str(
+            path.relative_to(INPUT_DIR)
+        ).replace("\\", "/")
 
-        index.setdefault(relative, path)
+        # Store every candidate for each lookup key.
+        # Never silently overwrite a different image.
+        keys = {
+            relative,
+            path.name,
+            path.stem
+        }
 
-        index.setdefault(path.name, path)
+        for key in keys:
+            index.setdefault(key, []).append(path)
 
-        index.setdefault(path.stem, path)
-
-    print("Indexed image references:", len(index))
+    print("Indexed image lookup keys:", len(index))
 
     return index
 
@@ -358,24 +416,42 @@ def resolve_batch_image(image_id, image_index):
         image_id + ".jpg",
         image_id + ".jpeg",
         image_id + ".png",
+        image_id + ".webp",
         Path(image_id).name,
         Path(image_id).stem
     ]
 
     for candidate in candidates:
 
-        if candidate in image_index:
-            return image_index[candidate]
+        matches = image_index.get(candidate, [])
+
+        if not matches:
+            continue
+
+        unique_paths = sorted(
+            set(matches),
+            key=lambda path: str(path)
+        )
+
+        if len(unique_paths) > 1:
+
+            raise RuntimeError(
+                f"Ambiguous image_id '{image_id}'. "
+                f"Multiple images match '{candidate}': "
+                + ", ".join(str(p) for p in unique_paths[:5])
+            )
+
+        return unique_paths[0]
 
     raise FileNotFoundError(
         f"Image not found for batch image_id: {image_id}. "
-        "Make sure the batch images are included in a Kaggle input dataset."
+        "The referenced image must exist in a Kaggle input dataset."
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # BATCH LABEL HANDLING
-# ---------------------------------------------------------
+# =========================================================
 
 def normalize_label(label, class_to_idx):
 
@@ -390,7 +466,7 @@ def normalize_label(label, class_to_idx):
         return normalized
 
     raise ValueError(
-        f"Unknown batch label '{label}'. "
+        f"Unknown Food101 label: '{label}'. "
         "Labels must match one of the 101 Food101 classes."
     )
 
@@ -405,6 +481,7 @@ def load_batch_samples(batch_csv, classes):
     image_index = build_image_index()
 
     samples = []
+    seen_ids = set()
 
     with batch_csv.open(
         "r",
@@ -414,22 +491,34 @@ def load_batch_samples(batch_csv, classes):
 
         reader = csv.DictReader(file)
 
-        required_columns = {"image_id", "label"}
+        required = {"image_id", "label"}
 
-        if not required_columns.issubset(
+        if not required.issubset(
             set(reader.fieldnames or [])
         ):
-
             raise ValueError(
                 "Batch CSV must contain image_id and label columns."
             )
 
         for row_number, row in enumerate(reader, start=2):
 
-            image_id = row["image_id"]
+            image_id = normalize_image_id(row.get("image_id", ""))
+
+            if not image_id:
+                raise ValueError(
+                    f"Empty image_id at CSV row {row_number}."
+                )
+
+            if image_id in seen_ids:
+                raise ValueError(
+                    f"Duplicate image_id '{image_id}' "
+                    f"at CSV row {row_number}."
+                )
+
+            seen_ids.add(image_id)
 
             label = normalize_label(
-                row["label"],
+                row.get("label", ""),
                 class_to_idx
             )
 
@@ -443,16 +532,19 @@ def load_batch_samples(batch_csv, classes):
             )
 
     if not samples:
-        raise ValueError("The batch CSV contains no usable samples.")
+        raise ValueError("Batch CSV contains no usable samples.")
+
+    if len(samples) > 1000:
+        raise ValueError("Batch contains more than 1000 samples.")
 
     print("New batch images:", len(samples))
 
     return samples
 
 
-# ---------------------------------------------------------
+# =========================================================
 # MODEL
-# ---------------------------------------------------------
+# =========================================================
 
 def create_model(num_classes, pretrained=False):
 
@@ -479,6 +571,9 @@ def extract_state_dict(state):
     if isinstance(state, dict) and "model_state_dict" in state:
         state = state["model_state_dict"]
 
+    if not isinstance(state, dict):
+        raise ValueError("Invalid model checkpoint format.")
+
     cleaned = {}
 
     for key, value in state.items():
@@ -493,50 +588,55 @@ def extract_state_dict(state):
 
 def load_model_weights(model, model_path, device):
 
-    state = torch.load(
-        model_path,
-        map_location=device
-    )
+    try:
+        state = torch.load(
+            model_path,
+            map_location=device,
+            weights_only=True
+        )
+    except TypeError:
+        state = torch.load(
+            model_path,
+            map_location=device
+        )
 
     state = extract_state_dict(state)
 
     model.load_state_dict(state, strict=True)
 
-    print("Loaded model:", model_path)
+    print("Loaded model weights:", model_path)
 
 
-# ---------------------------------------------------------
+# =========================================================
 # PREVIOUS MODEL DISCOVERY
-# ---------------------------------------------------------
+# =========================================================
 
 def locate_previous_file(filename):
 
-    candidates = []
-
-    for path in INPUT_DIR.rglob(filename):
-
-        if path.is_file():
-            candidates.append(path)
+    candidates = [
+        path
+        for path in INPUT_DIR.rglob(filename)
+        if path.is_file()
+    ]
 
     if not candidates:
         raise FileNotFoundError(
-            f"Could not find {filename} under /kaggle/input. "
-            "Include the previous model/checkpoint dataset as a kernel input."
+            f"Could not find {filename} under /kaggle/input."
         )
 
     if len(candidates) > 1:
 
         raise RuntimeError(
             f"Multiple {filename} files found. "
-            "Include only one previous model/checkpoint dataset."
+            "Include only one checkpoint dataset."
         )
 
     return candidates[0]
 
 
-# ---------------------------------------------------------
+# =========================================================
 # VERSION MANAGEMENT
-# ---------------------------------------------------------
+# =========================================================
 
 def bump_version(version):
 
@@ -553,9 +653,9 @@ def bump_version(version):
     return f"v{major}.{minor}.{patch + 1}"
 
 
-# ---------------------------------------------------------
+# =========================================================
 # TRAINING
-# ---------------------------------------------------------
+# =========================================================
 
 def train_epoch(
     model,
@@ -613,16 +713,15 @@ def train_epoch(
 
         total += labels.size(0)
 
-    average_loss = total_loss / max(total, 1)
+    return (
+        total_loss / max(total, 1),
+        correct / max(total, 1)
+    )
 
-    accuracy = correct / max(total, 1)
 
-    return average_loss, accuracy
-
-
-# ---------------------------------------------------------
+# =========================================================
 # EVALUATION
-# ---------------------------------------------------------
+# =========================================================
 
 @torch.no_grad()
 def evaluate(model, loader, criterion, device):
@@ -659,16 +758,16 @@ def evaluate(model, loader, criterion, device):
 
         total += labels.size(0)
 
-    accuracy = correct / max(total, 1)
+    return (
+        total_loss / max(total, 1),
+        correct / max(total, 1),
+        total
+    )
 
-    average_loss = total_loss / max(total, 1)
 
-    return average_loss, accuracy, total
-
-
-# ---------------------------------------------------------
+# =========================================================
 # CHECKPOINT
-# ---------------------------------------------------------
+# =========================================================
 
 def save_checkpoint(
     model,
@@ -678,10 +777,11 @@ def save_checkpoint(
     path
 ):
 
-    model_to_save = model.module if isinstance(
-        model,
-        nn.DataParallel
-    ) else model
+    model_to_save = (
+        model.module
+        if isinstance(model, nn.DataParallel)
+        else model
+    )
 
     checkpoint = {
         "epoch": epoch,
@@ -698,9 +798,9 @@ def save_checkpoint(
     torch.save(checkpoint, path)
 
 
-# ---------------------------------------------------------
+# =========================================================
 # MAIN
-# ---------------------------------------------------------
+# =========================================================
 
 def main():
 
@@ -728,6 +828,12 @@ def main():
         "--test-file",
         type=Path,
         default=WORK_DIR / "test.txt"
+    )
+
+    parser.add_argument(
+        "--reserved-file",
+        type=Path,
+        default=WORK_DIR / "reserved.txt"
     )
 
     parser.add_argument(
@@ -798,14 +904,12 @@ def main():
     dataset_dir = args.dataset_dir
 
     image_dir = dataset_dir / "images"
+    meta_dir = dataset_dir / "meta"
 
     if not image_dir.is_dir():
-
         raise FileNotFoundError(
             f"Food101 images directory not found: {image_dir}"
         )
-
-    meta_dir = dataset_dir / "meta"
 
     classes = sorted(
         read_lines(meta_dir / "classes.txt")
@@ -832,8 +936,11 @@ def main():
     if args.mode in ("auto", "incremental"):
 
         try:
+
             batch_csv = locate_batch_csv(args.batch_csv)
+
             previous_model = locate_previous_file("model.pt")
+
             previous_metrics = locate_previous_file("metrics.json")
 
             mode = "incremental"
@@ -851,15 +958,8 @@ def main():
 
     if mode == "initial":
 
-        if args.mode == "incremental":
-            raise RuntimeError(
-                "Incremental mode requires a batch CSV and previous model."
-            )
-
         epochs = INITIAL_EPOCHS
-
         batch_id = "initial"
-
         model_version = "v1.0.0"
 
         print("Training mode: INITIAL")
@@ -875,7 +975,7 @@ def main():
         )
 
         old_metrics = json.loads(
-            previous_metrics.read_text()
+            previous_metrics.read_text(encoding="utf-8")
         )
 
         model_version = bump_version(
@@ -887,13 +987,18 @@ def main():
         print("Batch ID:", batch_id)
 
     # -----------------------------------------------------
-    # GENERATE OR LOAD SPLIT
+    # GENERATE OR VALIDATE SPLITS
     # -----------------------------------------------------
 
-    if (
-        not args.train_file.is_file()
-        or not args.test_file.is_file()
-    ):
+    split_files = [
+        args.train_file,
+        args.test_file,
+        args.reserved_file
+    ]
+
+    if not all(path.is_file() for path in split_files):
+
+        print("One or more split files are missing.")
 
         print("Generating deterministic Food101 split...")
 
@@ -901,6 +1006,12 @@ def main():
             dataset_dir,
             args.train_file.parent
         )
+
+    validate_split_files(
+        args.train_file,
+        args.test_file,
+        args.reserved_file
+    )
 
     train_samples = food101_samples(
         args.train_file,
@@ -944,7 +1055,11 @@ def main():
 
         print("Replay images:", len(replay_samples))
         print("New batch images:", len(batch_samples))
-        print("Total incremental images:", len(final_train_samples))
+
+        print(
+            "Total incremental images:",
+            len(final_train_samples)
+        )
 
     else:
 
@@ -1037,7 +1152,11 @@ def main():
 
     if gpu_count > 1:
 
-        print("Using DataParallel across", gpu_count, "GPUs")
+        print(
+            "Using DataParallel across",
+            gpu_count,
+            "GPUs"
+        )
 
         model = nn.DataParallel(model)
 
@@ -1089,22 +1208,6 @@ def main():
             f"Loss: {train_loss:.4f} | "
             f"Accuracy: {train_accuracy:.4f} | "
             f"Time: {epoch_minutes:.2f} min"
-        )
-
-        model_to_save = (
-            model.module
-            if isinstance(model, nn.DataParallel)
-            else model
-        )
-
-        args.model_path.parent.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        torch.save(
-            model_to_save.state_dict(),
-            args.model_path
         )
 
         checkpoint_path = (
@@ -1162,6 +1265,11 @@ def main():
         model.module
         if isinstance(model, nn.DataParallel)
         else model
+    )
+
+    args.model_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
     )
 
     torch.save(
