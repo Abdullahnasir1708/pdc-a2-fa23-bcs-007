@@ -1,0 +1,19 @@
+
+{
+    "id": "abdullahnasirrrrr/pdc-a2-fa23-bcs-007-food101",
+    "title": "PDC A2 FA23 BCS 007 Food101",
+    "code_file": "train.py",
+    "language": "python",
+    "kernel_type": "script",
+    "is_private": "true",
+    "enable_gpu": "true",
+    "enable_internet": "true",
+    "machine_shape": "NvidiaTeslaT4x2",
+    "dataset_sources": [
+      "dansbecker/food-101"
+    ],
+    "competition_sources": [],
+    "kernel_sources": [],
+    "model_sources": []
+  }
+  
